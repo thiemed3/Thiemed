@@ -298,16 +298,65 @@ class StockPicking(models.Model):
             return qty or 0.0, move_uom
         return (move.product_uom_qty or 0.0), move_uom
 
+    def _l10n_cl_split_move_amount_by_lots(self, move, move_amounts, currency):
+        """Prepare PDF-only copies; keep the movement's DTE amounts untouched."""
+        move_uom = move.product_uom
+        lines = move.move_line_ids.sorted('id')
+        result = {}
+        weighted_lines = []
+        for line in lines:
+            line_amounts = dict(move_amounts, total_amount=0.0)
+            for key in ('price_unit', 'price_unit_disc'):
+                if key in line_amounts:
+                    line_amounts[key] = currency.round(move_uom._compute_price(
+                        line_amounts[key], line.product_uom_id,
+                    ))
+            result[line] = line_amounts
+            qty = line.quantity
+            if not qty:
+                continue
+            weight = line.product_uom_id._compute_quantity(
+                qty, move_uom, rounding_method='HALF-UP',
+            )
+            if move_uom.is_zero(weight):
+                continue
+            weighted_lines.append((line, weight))
+
+        base_amount = currency.round(move_amounts.get('total_amount', 0.0) or 0.0)
+        total_weight = sum(weight for _line, weight in weighted_lines)
+        if weighted_lines and not move_uom.is_zero(total_weight):
+            allocated = 0.0
+            last_index = len(weighted_lines) - 1
+            for index, (line, weight) in enumerate(weighted_lines):
+                if index == last_index:
+                    amount = currency.round(base_amount - allocated)
+                else:
+                    amount = currency.round(base_amount * weight / total_weight)
+                    # Several rounded shares must not exhaust more than the
+                    # movement amount and reverse the last lot's sign.
+                    remaining = currency.round(base_amount - allocated)
+                    amount = min(amount, remaining) if base_amount >= 0 else max(amount, remaining)
+                allocated = currency.round(allocated + amount)
+                result[line]['total_amount'] = amount
+        return result
+
     # ------------------ PDF: reutiliza exactamente los mismos montos ------------------
     def _prepare_pdf_values(self):
         res = super()._prepare_pdf_values()
         amounts = res['amounts']
         total_line_amounts = res['total_line_amounts']
+        currency = self.company_id.currency_id
+        lot_line_amounts = {}
+        for move, move_amounts in total_line_amounts.items():
+            lot_line_amounts.update(
+                self._l10n_cl_split_move_amount_by_lots(move, move_amounts, currency)
+            )
         res.update({
             'has_unit_price': any(l.get('price_unit', 0.0) != 0.0 for l in total_line_amounts.values()),
             'has_discount': any(l.get('total_discount', '0') != '0' for l in total_line_amounts.values()),
             'amount_untaxed': amounts['subtotal_amount_taxable'] + amounts['subtotal_amount_exempt'],
             'amount_tax': amounts['vat_amount'],
             'amount_total': amounts['total_amount'],
+            'lot_line_amounts': lot_line_amounts,
         })
         return res
