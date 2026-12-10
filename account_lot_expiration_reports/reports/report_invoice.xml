@@ -95,11 +95,11 @@
       </td>
     </xpath>
 
-    <!-- Cantidad (0 dec) -->
+    <!-- Keep fractional quantities at the configured Product Unit precision. -->
     <xpath expr="//t[@name='account_invoice_line_accountable']/td[@name='td_quantity']"
            position="replace">
       <td name="td_quantity" class="text-end">
-        <span t-out="qty_first" t-options="{'widget': 'float', 'precision': 0}"/>
+        <span t-out="qty_first" t-options="{'widget': 'float', 'decimal_precision': 'Product Unit'}"/>
         <span t-field="line.product_uom_id" groups="uom.group_uom"/>
       </td>
     </xpath>
@@ -132,7 +132,7 @@
               <span t-esc="line.only_name(lv2.get('component_name') or (line.name or line.product_id.display_name))"/>
             </td>
             <td class="text-end">
-              <span t-out="qty2" t-options="{'widget': 'float', 'precision': 0}"/>
+              <span t-out="qty2" t-options="{'widget': 'float', 'decimal_precision': 'Product Unit'}"/>
               <t t-if="uom2"><span class="ms-1" t-esc="uom2"/></t>
             </td>
             <td class="text-end">
