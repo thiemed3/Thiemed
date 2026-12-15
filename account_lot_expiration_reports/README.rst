@@ -44,3 +44,32 @@ nor this traceability calculation depend on it. The legacy ``action_post``
 implementation is intentionally unchanged. Repairing historical flags or
 documents, or introducing a workflow to explicitly assign ambiguous partial
 lots, requires a separate decision; this module does not invent that data.
+
+Invoice lot amounts and currencies (PDF)
+=======================================
+
+``_get_invoice_lot_report_rows`` prepares read-only copies for QWeb. It reuses
+``price_line_document`` and ``price_item_document`` from the Chilean standard
+line preparation, rather than recalculating the subtotal from quantity and
+unit price. Proven ordinary-product lots (including the exact historical
+fallback) receive proportional subtotals and discount amounts. Each share is
+rounded in the presented currency; the last positive-quantity lot absorbs the
+residual. Zero-quantity lots receive no amount, and rounding cannot reverse
+the final lot's sign. Unit price and discount percentage remain per-unit values.
+
+The monetary widget uses ``main_currency`` consistently: company currency for
+domestic invoices, even when the invoice is in USD/EUR/UF; invoice currency for
+export documents. The PDF discount is prepared in that same currency from the
+localized net base. A 100% discount keeps the pre-discount unit price (using the
+invoice's stored exchange rate if necessary). No current exchange-rate lookup
+is introduced during reprinting.
+
+Kit components retain their existing lot/component presentation with the kit
+amount on the first row and zero amounts on following rows. Their quantities
+must not be used as monetary weights for the kit. Unknown/invalid allocations
+keep one row with the full localized line amount.
+
+This helper does not change the shared ``_l10n_cl_get_line_amounts`` override,
+tax calculations, accounting entries, stored lot snapshots or DTE XML templates.
+Execution evidence, setup requirements and limitations are recorded in
+``VALIDATION.md``.

@@ -3,6 +3,7 @@ from unittest.mock import patch
 
 from odoo import Command, fields
 from odoo.tests import TransactionCase, tagged
+from odoo.tools import formatLang
 
 
 @tagged('post_install', '-at_install')
@@ -513,6 +514,220 @@ class TestSaleInvoiceReturnLots(TransactionCase):
         order.picking_ids.with_context(skip_backorder=True).button_validate()
         return order
 
+    def _render_invoice_html(self, invoice):
+        self.partner.lang = 'en_US'
+        report = self.env.ref('account.account_invoices')
+        with patch.object(
+            type(invoice), '_get_name_invoice_report',
+            return_value='l10n_cl.report_invoice_document',
+        ):
+            content, _format = report._render_qweb_html(report.report_name, invoice.ids)
+        return content.decode()
+
+    def _assert_report_lot_cells(self, invoice, expected, currency):
+        from lxml import html
+        tree = html.fromstring(self._render_invoice_html(invoice))
+        for lot_name, amounts in expected.items():
+            rendered = tree.xpath('//tr[td[4][normalize-space(.)="%s"]]' % lot_name)
+            self.assertTrue(rendered, lot_name)
+            for row in rendered:
+                cells = row.xpath('./td')
+                for column, amount in amounts.items():
+                    actual = ' '.join(' '.join(cells[column].itertext()).split())
+                    formatted = ' '.join(formatLang(self.env, amount, currency_obj=currency).split())
+                    self.assertEqual(actual, formatted, (lot_name, column))
+
+    def test_report_distributes_amounts_per_lot_and_keeps_accounting(self):
+        line, _move = self._sale(discount=10)
+        invoice, item = self._invoice(line)
+        rows = item._get_invoice_lot_report_rows()
+        self.assertEqual([row['qty'] for row in rows], [1.0, 4.0])
+        self.assertEqual([row['price_unit'] for row in rows], [100.0, 100.0])
+        self.assertEqual([row['discount_pct'] for row in rows], [10.0, 10.0])
+        self.assertEqual([row['discount_amount'] for row in rows], [10.0, 40.0])
+        self.assertEqual([row['subtotal'] for row in rows], [90.0, 360.0])
+        self.assertEqual(sum(row['subtotal'] for row in rows), item.price_subtotal)
+        # Accounting/taxes unchanged by report rendering data.
+        before = (item.price_unit, item.discount, item.price_subtotal, item.price_total,
+                  invoice.amount_untaxed, invoice.amount_tax, invoice.amount_total, item.debit, item.credit)
+        item._get_invoice_lot_report_rows()
+        after = (item.price_unit, item.discount, item.price_subtotal, item.price_total,
+                 invoice.amount_untaxed, invoice.amount_tax, invoice.amount_total, item.debit, item.credit)
+        self.assertEqual(before, after)
+
+        self._assert_report_lot_cells(invoice, {
+            self.lot_a.name: {5: 100, 7: 10, 8: 90},
+            self.lot_b.name: {5: 100, 7: 40, 8: 360},
+        }, self.company.currency_id)
+
+    def test_report_rounding_residual_keeps_exact_subtotal(self):
+        lot_c = self.env['stock.lot'].create({'name': '250521', 'product_id': self.product.id})
+        line, _move = self._sale([
+            (self.lot_a, 1, self.unit), (self.lot_b, 1, self.unit), (lot_c, 1, self.unit),
+        ], ordered=3)
+        _invoice, item = self._invoice(line, price_unit=100 / 3)
+        for sign in (1, -1):
+            item.price_unit = sign * 100 / 3
+            rows = item._get_invoice_lot_report_rows()
+            self.assertEqual([row['subtotal'] for row in rows], [sign * 33, sign * 33, sign * 34])
+            self.assertEqual(sum(row['subtotal'] for row in rows), item.price_subtotal)
+
+    def test_report_small_amounts_and_zero_lot_do_not_reverse_sign(self):
+        line, _move = self._sale(ordered=5)
+        _invoice, item = self._invoice(line, price_unit=0.4)
+        # Exercise several half-peso shares and a trailing zero snapshot row.
+        lotes = {str(i): {'cantidad': qty, 'traceability_status': 'known'}
+                 for i, qty in enumerate([1.25, 1.25, 1.25, 1.25, 0])}
+        with patch.object(type(item), 'get_lote_lines', return_value=lotes):
+            for sign in (1, -1):
+                item.price_unit = sign * 0.4
+                rows = item._get_invoice_lot_report_rows()
+                self.assertEqual(sum(row['subtotal'] for row in rows), sign * 2)
+                self.assertTrue(all(row['subtotal'] * sign >= 0 for row in rows))
+                self.assertEqual(rows[-1]['subtotal'], 0)
+
+    def test_report_domestic_and_export_use_main_currency(self):
+        usd = self.env.ref('base.USD')
+        usd.active = True
+        self.env['res.currency.rate'].create({
+            'name': fields.Date.today(),
+            'currency_id': usd.id,
+            'rate': 0.001,
+            'company_id': self.company.root_id.id,
+        })
+        self.pricelist.currency_id = usd
+        line, _move = self._sale(discount=10)
+        invoice, item = self._invoice(line, price_unit=10)
+        invoice.currency_id = usd
+        self.assertEqual(invoice.currency_id, usd)
+        before = item._l10n_cl_get_line_amounts()
+        rows = item._get_invoice_lot_report_rows(before)
+        self.assertTrue(all(row['currency'] == self.company.currency_id for row in rows))
+        self.assertEqual([row['price_unit'] for row in rows], [10000, 10000])
+        self.assertEqual([row['subtotal'] for row in rows], [9000, 36000])
+        self.assertEqual([row['discount_amount'] for row in rows], [1000, 4000])
+        self.assertEqual(sum(row['subtotal'] for row in rows), before['price_line_document'])
+        self._assert_report_lot_cells(invoice, {
+            self.lot_a.name: {5: 10000, 7: 1000, 8: 9000},
+            self.lot_b.name: {5: 10000, 7: 4000, 8: 36000},
+        }, self.company.currency_id)
+        self.assertEqual(item._l10n_cl_get_line_amounts(), before)
+
+        # An export document uses invoice currency, including its cents.
+        export_type = self.env['l10n_latam.document.type'].search([
+            ('code', '=', '110'), ('country_id.code', '=', 'CL'),
+        ], limit=1)
+        self.assertTrue(export_type)
+        invoice.l10n_latam_document_type_id = export_type
+        item.write({'tax_ids': [Command.clear()], 'price_unit': 10.01})
+        amounts = item._l10n_cl_get_line_amounts()
+        rows = item._get_invoice_lot_report_rows(amounts)
+        self.assertTrue(all(row['currency'] == usd for row in rows))
+        self.assertEqual(sum(row['subtotal'] for row in rows), amounts['price_line_document'])
+        self.assertEqual([row['subtotal'] for row in rows], [9.01, 36.04])
+        self._assert_report_lot_cells(invoice, {
+            self.lot_a.name: {5: amounts['price_item_document'], 7: 1, 8: 9.01},
+            self.lot_b.name: {5: amounts['price_item_document'], 7: 4.01, 8: 36.04},
+        }, usd)
+
+    def test_report_historical_and_refund_amounts_are_distributed(self):
+        line, _move = self._sale()
+        original, item = self._invoice(line)
+        original.action_post()
+        self._historical(item)
+        rows = item._get_invoice_lot_report_rows()
+        self.assertEqual(sum(row['subtotal'] for row in rows), item.price_subtotal)
+        self.assertEqual([row['qty'] for row in rows], [1.0, 4.0])
+        self.assertEqual([row['subtotal'] for row in rows], [100.0, 400.0])
+
+        credit = original._reverse_moves(default_values_list=[{'invoice_date': fields.Date.today()}])
+        refund = credit.invoice_line_ids.filtered(lambda row: row.product_id == self.product)
+        refund_rows = refund._get_invoice_lot_report_rows()
+        self.assertEqual(sum(row['subtotal'] for row in refund_rows), refund.price_subtotal)
+        self.assertTrue(all(row['currency'] == refund.currency_id for row in refund_rows))
+
+    def test_report_eur_and_uf_domestic_invoices_use_booked_rate(self):
+        for name, rate in (('EUR', 0.001), ('UF', 0.000025)):
+            with self.subTest(currency=name):
+                currency = self.env['res.currency'].with_context(active_test=False).search([
+                    ('name', '=', name),
+                ], limit=1)
+                self.assertTrue(currency)
+                currency.active = True
+                self.env['res.currency.rate'].create({
+                    'name': fields.Date.today(), 'currency_id': currency.id,
+                    'rate': rate, 'company_id': self.company.root_id.id,
+                })
+                line, _move = self._sale(discount=10)
+                invoice, item = self._invoice(line, price_unit=10)
+                invoice.currency_id = currency
+                amounts = item._l10n_cl_get_line_amounts()
+                rows = item._get_invoice_lot_report_rows(amounts)
+                self.assertTrue(all(row['currency'] == self.company.currency_id for row in rows))
+                self.assertEqual(sum(row['subtotal'] for row in rows), amounts['price_line_document'])
+                self.assertEqual(rows[0]['subtotal'], 9 / rate)
+                self.assertEqual(rows[1]['subtotal'], 36 / rate)
+                self.assertEqual([row['discount_amount'] for row in rows], [1 / rate, 4 / rate])
+
+    def test_report_tax_included_preserves_localized_subtotal(self):
+        tax = self.tax.copy({'price_include_override': 'tax_included'})
+        line, _move = self._sale(discount=10)
+        invoice, item = self._invoice(line, price_unit=119, tax_ids=[Command.set(tax.ids)])
+        amounts = item._l10n_cl_get_line_amounts()
+        self.assertEqual(item.price_subtotal, 450)
+        self.assertEqual(amounts['price_line_document'], 450)
+        rows = item._get_invoice_lot_report_rows(amounts)
+        self.assertEqual([row['price_unit'] for row in rows], [100, 100])
+        self.assertEqual([row['subtotal'] for row in rows], [90, 360])
+        self.assertEqual([row['discount_amount'] for row in rows], [10, 40])
+        self._assert_report_lot_cells(invoice, {
+            self.lot_a.name: {5: 100, 7: 10, 8: 90},
+            self.lot_b.name: {5: 100, 7: 40, 8: 360},
+        }, self.company.currency_id)
+        self.assertEqual(item._l10n_cl_get_line_amounts(), amounts)
+
+    def test_report_unknown_negative_zero_and_full_discount(self):
+        line, _move = self._sale()
+        for quantity in (1, -1, 0):
+            _invoice, item = self._invoice(line, quantity)
+            before = item._l10n_cl_get_line_amounts()
+            rows = item._get_invoice_lot_report_rows(before)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]['subtotal'], before['price_line_document'])
+        _invoice, item = self._invoice(line, 5, discount=100)
+        rows = item._get_invoice_lot_report_rows()
+        self.assertTrue(all(row['subtotal'] == 0 for row in rows))
+        self.assertEqual(sum(row['discount_amount'] for row in rows), 500)
+        self.assertEqual(rows[0]['price_unit'], 100)
+
+    def test_report_fractional_uom_return_credit_and_reprint(self):
+        line, move = self._sale([
+            (self.lot_a, 1, self.box), (self.lot_b, 1, self.unit),
+        ], ordered=3, discount=10)
+        self._return(move, self.lot_a)
+        invoice, item = self._invoice(line, 1, product_uom_id=self.box.id, price_unit=200)
+        amounts_before = item._l10n_cl_get_line_amounts()
+        total_before = invoice.amount_total
+        self.assertEqual([row['subtotal'] for row in item._get_invoice_lot_report_rows()], [90, 90])
+        # Numeric synthetic header for the CL report; the journal deliberately
+        # remains non-electronic, so posting cannot generate a DTE.
+        invoice.name = '123'
+        invoice.action_post()
+        credit = invoice._reverse_moves(default_values_list=[{'invoice_date': fields.Date.today()}])
+        refund = credit.invoice_line_ids.filtered(lambda row: row.product_id == self.product)
+        self.assertEqual([row['subtotal'] for row in refund._get_invoice_lot_report_rows()], [90, 90])
+        self._historical(item)
+        stored = (item.cantidad_lote, item.write_date)
+        stock_before = move.move_line_ids.read(['quantity', 'lot_id', 'write_date'])
+        self._assert_report_lot_cells(invoice, {
+            self.lot_a.name: {5: 200, 7: 10, 8: 90},
+            self.lot_b.name: {5: 200, 7: 10, 8: 90},
+        }, self.company.currency_id)
+        self.assertEqual((item.cantidad_lote, item.write_date), stored)
+        self.assertEqual(item._l10n_cl_get_line_amounts(), amounts_before)
+        self.assertEqual(invoice.amount_total, total_before)
+        self.assertEqual(move.move_line_ids.read(['quantity', 'lot_id', 'write_date']), stock_before)
+
     def test_historical_kit_full_invoice_keeps_component_lots(self):
         if 'mrp.bom' not in self.env:
             self.skipTest('mrp is not installed in this database')
@@ -528,6 +743,10 @@ class TestSaleInvoiceReturnLots(TransactionCase):
             {'KIT-A-1': 2, 'KIT-A-2': 1, 'KIT-B-1': 6},
         )
         self.assertTrue(all(row['traceability_status'] == 'historical' for row in details.values()))
+        amounts = item._l10n_cl_get_line_amounts()
+        rows = item._get_invoice_lot_report_rows(amounts)
+        self.assertEqual([row['subtotal'] for row in rows], [amounts['price_line_document'], 0, 0])
+        self.assertEqual([row['price_unit'] for row in rows], [amounts['price_item_document'], 0, 0])
 
     def test_historical_kit_partial_is_unknown(self):
         if 'mrp.bom' not in self.env:

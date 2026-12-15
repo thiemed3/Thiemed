@@ -414,6 +414,92 @@ class AccountMoveLines(models.Model):
         details = self._historical_lot_lines(base)
         return details or self._unassigned_lot_lines(base)
 
+    def _get_invoice_lot_report_rows(self, line_amounts=None):
+        """Return ordered lot rows with display amounts for the invoice report.
+
+        Amounts are proportional to the lot quantity and preserve the line's
+        displayed subtotal/discount by rounding the last row as a residual.
+        This only affects report rendering; accounting/taxes/XML are untouched.
+        """
+        self.ensure_one()
+        lotes = self.get_lote_lines()
+        rows = []
+        if line_amounts is None:
+            line_amounts = self._l10n_cl_get_line_amounts()
+        currency = line_amounts['main_currency']
+        price_unit = line_amounts['price_item_document']
+        line_subtotal = currency.round(line_amounts['price_line_document'])
+        # The existing shared override returns total_discount in invoice currency.
+        # Prepare the standard CL discount in main_currency ONLY for this report;
+        # never change the shared values consumed by the DTE/XML pipeline.
+        if self.discount != 100:
+            line_discount = currency.round(
+                line_amounts['price_subtotal'] / (1 - self.discount / 100) * self.discount / 100
+            )
+        else:
+            rate = self.move_id.invoice_currency_rate or 1.0
+            price_unit = self.price_unit / rate if currency != self.currency_id else self.price_unit
+            line_discount = currency.round(price_unit * self.quantity)
+
+        # Kit component quantities have different products/UoMs and cannot be
+        # weights for the invoiced kit price. Preserve first-row-only amounts.
+        distribute = (
+            not self._phantom_kit_bom()
+            and self.quantity > 0
+            and all(row.get('traceability_status') in ('known', 'historical')
+                    and row['cantidad'] >= 0 for row in lotes.values())
+            and not float_compare(sum(row['cantidad'] for row in lotes.values()), self.quantity,
+                                  precision_rounding=self.product_uom_id.rounding)
+        )
+        positive_keys = [key for key, row in lotes.items() if row['cantidad'] > 0]
+        total_weight = sum(lotes[key]['cantidad'] for key in positive_keys)
+
+        allocated_subtotal = 0.0
+        allocated_discount = 0.0
+        for index, (key, lv) in enumerate(lotes.items()):
+            qty = lv['cantidad']
+            if not distribute:
+                subtotal = line_subtotal if index == 0 else 0.0
+                discount = line_discount if index == 0 else 0.0
+            elif not qty:
+                subtotal = discount = 0.0
+            elif key == positive_keys[-1]:
+                subtotal = currency.round(line_subtotal - allocated_subtotal)
+                discount = currency.round(line_discount - allocated_discount)
+            else:
+                ratio = qty / total_weight
+                subtotal = currency.round(line_subtotal * ratio)
+                discount = currency.round(line_discount * ratio)
+                # Never consume more than the remaining amount (avoids sign flips).
+                remaining_subtotal = currency.round(line_subtotal - allocated_subtotal)
+                remaining_discount = currency.round(line_discount - allocated_discount)
+                if line_subtotal >= 0:
+                    subtotal = min(subtotal, remaining_subtotal)
+                else:
+                    subtotal = max(subtotal, remaining_subtotal)
+                if line_discount >= 0:
+                    discount = min(discount, remaining_discount)
+                else:
+                    discount = max(discount, remaining_discount)
+            allocated_subtotal = currency.round(allocated_subtotal + subtotal)
+            allocated_discount = currency.round(allocated_discount + discount)
+            rows.append({
+                'key': key,
+                'lv': lv,
+                'qty': qty,
+                'price_unit': price_unit if distribute or index == 0 else 0.0,
+                'discount_pct': self.discount if distribute or index == 0 else 0.0,
+                'discount_amount': discount,
+                'subtotal': subtotal,
+                'currency': currency,
+                'uom_name': lv.get('udm') or (self.product_uom_id and self.product_uom_id.name) or '',
+                'lot_name': lv.get('nombre') or '',
+                'expiry': lv.get('fecha_vencimiento') or '',
+                'ref': lv.get('component_code') or (self.product_id.default_code or ''),
+                'description': self.only_name(lv.get('component_name') or (self.name or self.product_id.display_name)),
+            })
+        return rows
+
     def only_name(self, name):
         if name and ']' in name:
             return name.split(']')[1]
