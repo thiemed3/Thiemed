@@ -40,13 +40,7 @@ class SaleOrderLine(models.Model):
             rec.cantidad_lote = json.dumps(cantidad_lote)
 
     def _prepare_invoice_line(self, **optional_values):
-        res = super(SaleOrderLine, self)._prepare_invoice_line()
-
-        move_lines = self.move_ids.mapped('move_line_ids')
-        for move_line in move_lines:
-            if self.product_id == move_lines.product_id:
-                if not move_line.is_factured:
-                    res.update({'cantidad_lote': self.cantidad_lote, 'quantity': move_line.qty_done})
-        return res
-
+        # Financial quantities belong to sale's invoice policy, not individual
+        # stock move lines (which also include customer returns).
+        return super()._prepare_invoice_line(**optional_values)
 
